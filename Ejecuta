@@ -1,0 +1,78 @@
+Este es un problema clásico de **acumulados y saldos compensados** (running totals with carry-over). En BigQuery, la mejor forma de resolverlo es mediante **Funciones de Ventana (Window Functions)**.
+
+La lógica para resolver esto no es simplemente restar el mes anterior, sino calcular el **saldo neto acumulado** hasta la fecha y observar cuánto de ese saldo "cruza" la barrera del cero hacia el lado positivo en cada mes.
+
+### La Lógica Matemática
+
+Para obtener lo que "realmente se factura" (lo que el cliente debe pagar ese mes), usaremos esta fórmula:
+
+1. Calculamos el `SALDO_ACUMULADO` de todos los meses hasta el actual.
+2. La facturación real del mes es la diferencia entre el **Máximo entre 0 y el saldo acumulado actual** y el **Máximo entre 0 y el saldo acumulado del mes anterior**.
+
+---
+
+### Solución en BigQuery SQL
+
+Aquí tienes el código estructurado paso a paso:
+
+```sql
+WITH FacturacionMensual AS (
+    -- Paso 1: Agregamos el detalle por cliente y mes
+    SELECT 
+        ID_CLIENTE,
+        DATE_TRUNC(MES, MONTH) AS MES, -- Aseguramos que el mes sea el primer día
+        SUM(AMOUNT) AS MONTO_BRUTO
+    FROM `tu_proyecto.tu_dataset.tu_tabla`
+    GROUP BY 1, 2
+),
+Acumulados AS (
+    -- Paso 2: Calculamos el total acumulado por cliente a lo largo del tiempo
+    SELECT 
+        ID_CLIENTE,
+        MES,
+        MONTO_BRUTO,
+        SUM(MONTO_BRUTO) OVER (
+            PARTITION BY ID_CLIENTE 
+            ORDER BY MES 
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS SALDO_ACUMULADO
+    FROM FacturacionMensual
+)
+-- Paso 3: Calculamos la facturación real compensada
+SELECT 
+    ID_CLIENTE,
+    MES,
+    MONTO_BRUTO,
+    SALDO_ACUMULADO,
+    -- Formula: GREATEST(0, Acumulado_Actual) - GREATEST(0, Acumulado_Anterior)
+    GREATEST(0, SALDO_ACUMULADO) - 
+    GREATEST(0, COALESCE(LAG(SALDO_ACUMULADO) OVER (PARTITION BY ID_CLIENTE ORDER BY MES), 0)) 
+    AS FACTURACION_REAL
+FROM Acumulados
+ORDER BY ID_CLIENTE, MES;
+
+```
+
+---
+
+### Explicación del funcionamiento
+
+Para entender por qué esto funciona, veamos un ejemplo con un cliente que tiene notas de crédito (abonos):
+
+| Mes | Monto Bruto | Saldo Acumulado | Cálculo Real (Gretest Actual - Greatest Anterior) | **Facturación Real** |
+| --- | --- | --- | --- | --- |
+| Enero | 100 | 100 |  | **100** |
+| Febrero | -150 | -50 |  (pero el resultado no puede ser negativo en el primer término) | **0** |
+| Marzo | 100 | 50 |  | **50** |
+| Abril | 100 | 150 |  | **100** |
+
+* **En Febrero:** El cliente tenía -50 de saldo. Como el saldo es negativo, la facturación real es 0 (no paga nada).
+* **En Marzo:** El cliente factura 100 brutos, pero como debía 50 del mes anterior, el acumulado sube a +50. La fórmula detecta que el "valor positivo" pasó de 0 a 50, por lo que solo factura 50.
+* **En Abril:** El acumulado sube de 50 a 150, por lo que factura los 100 íntegros.
+
+### Consideraciones para BigQuery:
+
+* **`DATE_TRUNC`**: He asumido que tu columna `MES` puede ser un formato fecha; si es un string, deberías convertirlo a `DATE` para que el `ORDER BY` de la función de ventana funcione correctamente.
+* **`COALESCE`**: Se usa en el `LAG` para que el primer mes de la historia del cliente compare contra 0 en lugar de contra un valor nulo.
+
+¿Te gustaría que ajustemos la consulta para que también te muestre cuánto "saldo negativo" queda pendiente de compensar para el mes siguiente?
